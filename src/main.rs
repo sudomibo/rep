@@ -1,16 +1,19 @@
 use crate::EntryType::{Directory, File, Symlink, Unknown};
-use std::fmt::Formatter;
 use std::{
-    fmt,
+    cmp::PartialEq,
+    env, fmt,
+    fmt::Formatter,
     fs::{self},
     io,
     io::{BufRead, BufReader, prelude::*},
     net::{TcpListener, TcpStream},
+    path::Path,
     sync::{Arc, Mutex, mpsc},
     thread,
 };
 
 const LISTENER_ADDR: &str = "127.0.0.1:8888";
+const LISTENER_PROTOCOL: &str = "http://";
 
 fn main() {
     http_ui();
@@ -109,6 +112,7 @@ fn handle_http_connection(mut stream: TcpStream) {
         .take_while(|line| !line.is_empty())
         .collect();
 
+    // TODO refactor this mess
     let mut content = None;
     let status_line = {
         if !http_request.is_empty() {
@@ -119,11 +123,26 @@ fn handle_http_connection(mut stream: TcpStream) {
                     .unwrap()
                     .strip_suffix(" HTTP/1.1")
                     .unwrap();
-
                 let listing = match resource.len() {
                     0 => html_ls("./"),
-                    _ => html_ls(resource),
+                    _ => {
+                        if !intended_traversal(resource).unwrap_or(false) {
+                            String::from("Nope") // TODO propagate as 403
+                        } else {
+                            let path = Path::new(resource);
+                            if path.is_dir() {
+                                html_ls(resource)
+                            } else if path.is_file() {
+                                // TODO file content instead of directory listing
+                                String::from("TODO: File")
+                            } else {
+                                // TODO other
+                                String::from("TODO")
+                            }
+                        }
+                    }
                 };
+
                 content = Some(format!("{}{}{}", html_header(), listing, html_footer()));
                 "HTTP/1.1 200 OK"
             } else {
@@ -136,12 +155,12 @@ fn handle_http_connection(mut stream: TcpStream) {
 
     let http_response = match content {
         Some(content) => format!(
-            "{}\r\nContent-Length: {}\r\n\r\n{}",
+            "{}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             status_line,
             content.len(),
             content
         ),
-        None => format!("{}\r\n\r\n", status_line),
+        None => format!("{}\r\nConnection: close\r\n\r\n", status_line),
     };
     stream.write_all(http_response.as_bytes()).unwrap();
 }
@@ -159,23 +178,51 @@ fn html_footer() -> String {
     footer
 }
 
-fn html_ls(location: &str) -> String {
-    let mut table = String::new();
-    let entries = ls(location).unwrap_or(Vec::new());
-    table.push_str("<table><tr><th>Type</th><th>Name</th></tr>");
-    for entry in entries {
-        table.push_str(
-            format!(
-                "<tr><td>{0}</td><td><a href=\"{1}\">{1}</a></td></tr>",
-                entry.0, entry.1
-            )
-            .as_str(),
-        );
+fn intended_traversal(location: &str) -> io::Result<bool> {
+    // intention is not to support traversing "above" the directory where the server is executed
+    let cwd = env::current_dir()?.canonicalize()?;
+    let canonicalized = fs::canonicalize(cwd.join(location))?;
+    match canonicalized.starts_with(cwd) {
+        true => Ok(true),
+        false => Ok(false),
     }
-    table.push_str("</table>");
-    table
 }
 
+fn html_ls(location: &str) -> String {
+    let canonicalized = match fs::canonicalize(location) {
+        Ok(path) => String::from(path.to_str().unwrap_or("?")),
+        Err(_) => String::from("?"),
+    };
+
+    let mut table = String::new();
+    match ls(location) {
+        Ok(entries_result) => match entries_result {
+            Some(entry) => {
+                table.push_str("<table><tr><th>Type</th><th>Size</th><th>Name</th></tr>");
+                for e in entry {
+                    table.push_str(format!("<tr><td>{}</td>", e.0).as_str());
+                    table.push_str(format!("<td>{}</td>", e.1).as_str());
+                    table.push_str(
+                        format!(
+                            "<td><a href=\"{}{}/{}\">{}</a></td></tr>",
+                            LISTENER_PROTOCOL, LISTENER_ADDR, e.2, e.3
+                        )
+                        .as_str(),
+                    );
+                }
+                table.push_str("</table>");
+            }
+            None => {}
+        },
+        Err(_) => {
+            eprintln!("Error getting entries");
+        }
+    }
+
+    format!("<h1>{}</h1>{}", canonicalized, table)
+}
+
+#[derive(PartialEq)]
 enum EntryType {
     Directory,
     File,
@@ -194,27 +241,65 @@ impl fmt::Display for EntryType {
     }
 }
 
-fn ls(location: &str) -> io::Result<Vec<(EntryType, String)>> {
-    let mut entries: Vec<(EntryType, String)> = Vec::new();
-
-    for entry_result in fs::read_dir(location)? {
-        let entry_name = entry_result?.path();
-        let metadata = fs::metadata(&entry_name)?;
-        let entry_type: EntryType = {
-            if metadata.is_file() {
-                File
-            } else if metadata.is_dir() {
-                Directory
+fn direntry_type_size(path: &Path) -> (EntryType, u64) {
+    let metadata = fs::metadata(path);
+    match metadata {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                (Directory, metadata.len())
+            } else if metadata.is_file() {
+                (File, metadata.len())
             } else if metadata.is_symlink() {
-                Symlink
+                (Symlink, metadata.len())
             } else {
-                Unknown
+                (Unknown, 0)
             }
-        };
-        entries.push((entry_type, String::from(entry_name.to_str().unwrap())));
+        }
+        Err(_) => (Unknown, 0),
     }
+}
 
-    Ok(entries)
+fn ls(location: &str) -> io::Result<Option<Vec<(EntryType, u64, String, String)>>> {
+    let mut entries: Vec<(EntryType, u64, String, String)> = Vec::new();
+    let path = Path::new(location);
+    if path.is_dir() {
+        entries.push((
+            Directory,
+            direntry_type_size(path).1,
+            String::from(fs::canonicalize(path)?.to_str().unwrap_or("./")),
+            String::from("."),
+        ));
+        let below = fs::canonicalize(path.join("../"))?;
+        entries.push((
+            Directory,
+            direntry_type_size(Path::new("../")).1,
+            String::from(below.to_str().unwrap_or("../")),
+            String::from(".."),
+        ));
+        for entry_result in fs::read_dir(location)? {
+            let entry_name = entry_result?.path();
+            let entry_type_size = direntry_type_size(&entry_name);
+            match entry_name.file_name() {
+                Some(file_name) => {
+                    entries.push((
+                        entry_type_size.0,
+                        entry_type_size.1,
+                        String::from(entry_name.to_str().unwrap()),
+                        String::from(file_name.to_str().unwrap()),
+                    ));
+                }
+                None => {
+                    eprintln!(
+                        "Could not get file_name for {}",
+                        entry_name.to_str().unwrap_or("?")
+                    );
+                }
+            }
+        }
+    } else {
+        return Ok(None);
+    }
+    Ok(Some(entries))
 }
 
 #[cfg(test)]
